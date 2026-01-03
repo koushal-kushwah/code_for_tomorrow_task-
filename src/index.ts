@@ -3,6 +3,7 @@ import { config } from "./configs/index.config.js";
 import logger from "./configs/logger.js";
 import { connectDB } from "./configs/configDB.js";
 import createApp from "./app.js";
+import { initializeRedis } from "./utils/redisHealthCheck.js";
 
 const gracefulShutdown = async (server: http.Server) => {
     server.close(() => {
@@ -24,6 +25,7 @@ const createServer = async () => {
         const app = createApp();
         const server = http.createServer(app);
         await connectDB();
+        await initializeRedis();
 
         const PORT = config.PORT || 9999;
 

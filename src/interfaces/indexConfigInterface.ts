@@ -6,4 +6,7 @@ export interface Config {
     DB_STRING: string;
     API_Key: string,
     BASE_URL: string,
+    REDIS_HOST: string,
+    REDIS_PORT: number,
+    REDIS_PASSWORD: string,
 }

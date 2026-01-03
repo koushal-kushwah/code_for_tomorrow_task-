@@ -7,18 +7,27 @@ import axios from "axios";
 import logger from "../configs/logger.js";
 import mongoose from "mongoose";
 import type { IForecast, IWeatherRecord } from "../interfaces/weatherModelInterface.js";
+import {
+    cacheWeatherData,
+    getCachedWeather,
+    cacheMultipleCities,
+    getCachedMultipleCities,
+    deleteWeatherCache
+} from "../services/redis.service.js";
+import { redis } from "../configs/redis.js"
 
-// Helper 1: Ek city ka data fetch karega
+// Helper function to fetch from API
 async function fetchCityWeather(city: string) {
     try {
-        const response = await axios.get(`${config.BASE_URL}${city}&days=5&aqi=yes&alerts=yes`);
+        const response = await axios.get(
+            `${config.BASE_URL}${city}&days=5&aqi=yes&alerts=yes`
+        );
         return response.data;
     } catch (error) {
         throw new ApiError(500, `Failed to fetch data for ${city}`);
     }
 }
 
-// Helper 2: Forecast data extract karega
 function extractForecastData(forecastData: any): IForecast {
     const forecastDays = forecastData.forecastday.slice(0, 5);
 
@@ -46,77 +55,24 @@ function extractForecastData(forecastData: any): IForecast {
     };
 }
 
-// Helper 3: Warning check karega
 function checkWarning(currentTemp: number, threshold = 35) {
     return currentTemp > threshold ? `Temperature > ${threshold}°C` : null;
 }
 
-// Main Controller Function
-// export const fetchMultipleCitiesController = async (
-//     req: Request<{}, {}, { cities: string[] }>,
-//     res: Response,
-//     next: NextFunction
-// ): Promise<void> => {
-//     try {
-//         const { cities } = req.body;
-//         if (!cities || !Array.isArray(cities)) {
-//             throw new ApiError(400, "Cities array is required");
-//         }
-
-//         const weatherDataList = [];
-//         const allTemperatures = [];
-
-//         // Har city ke liye data fetch karo
-//         for (const city of cities) {
-//             const rawData = await fetchCityWeather(city);
-
-//             const currentTemp = rawData.current.temp_c;
-//             allTemperatures.push(currentTemp);
-
-//             const cityData = {
-//                 city: rawData.location.name,
-//                 country: rawData.location.country,
-//                 temperature: currentTemp,
-//                 description: rawData.current.condition.text,
-//                 humidity: rawData.current.humidity,
-//                 windSpeed: rawData.current.wind_kph,
-//                 forecast: extractForecastData(rawData.forecast),
-//                 warning: checkWarning(currentTemp)
-//             };
-
-//             // Database mein save karo
-//             await WeatherRecord.findOneAndUpdate(
-//                 { city: cityData.city },
-//                 cityData,
-//                 { upsert: true, new: true }
-//             );
-
-//             weatherDataList.push(cityData);
-//         }
-
-//         // Analytics calculate karo
-//         const averageTemp = allTemperatures.reduce((a, b) => a + b, 0) / allTemperatures.length;
-//         const highestTemp = Math.max(...allTemperatures);
-//         const lowestTemp = Math.min(...allTemperatures);
-//         const highestCity = weatherDataList.find(d => d.temperature === highestTemp);
-//         const lowestCity = weatherDataList.find(d => d.temperature === lowestTemp);
-//         const hotCities = weatherDataList.filter(d => d.warning).map(d => d.city);
-
-//         // Response banao
-//         const analyticsResult = {
-//             averageTemperature: parseFloat(averageTemp.toFixed(1)),
-//             highestTemperature: { city: highestCity?.city, temp: highestTemp },
-//             lowestTemperature: { city: lowestCity?.city, temp: lowestTemp },
-//             hotCities: hotCities,
-//             allData: weatherDataList
-//         };
-
-//         successResponse(res, true, "Weather analytics fetched successfully", analyticsResult);
-
-//     } catch (error) {
-//         next(error);
-//     }
-// };
+// Format city data
+function formatCityData(rawData: any) {
+    return {
+        city: rawData.location.name,
+        country: rawData.location.country,
+        temperature: rawData.current.temp_c,
+        description: rawData.current.condition.text,
+        humidity: rawData.current.humidity,
+        windSpeed: rawData.current.wind_kph,
+        forecast: extractForecastData(rawData.forecast),
+        warning: checkWarning(rawData.current.temp_c),
+        timestamp: new Date()
+    };
+}
 
 export const fetchMultipleCitiesController = async (
     req: Request<{}, {}, { cities: string[] }>,
@@ -129,115 +85,90 @@ export const fetchMultipleCitiesController = async (
             throw new ApiError(400, "Cities array is required");
         }
 
+        // Sort cities for consistent cache key
+        const sortedCities = [...cities].sort();
+
+        // Try to get from cache first
+        const cacheKey = sortedCities.join(',');
+        const cachedData = await getCachedMultipleCities(sortedCities);
+
+        if (cachedData) {
+            logger.info(`Cache hit for cities: ${cacheKey}`);
+            return successResponse(
+                res,
+                true,
+                "Weather analytics from cache",
+                cachedData
+            );
+        }
+
+        logger.info(`Cache miss for cities: ${cacheKey}`);
         const weatherDataList = [];
 
-        // Pehle saare cities ka data fetch aur save karo
         for (const city of cities) {
-            const rawData = await fetchCityWeather(city);
+            // Try to get individual city from cache
+            const cachedCityData = await getCachedWeather(city);
 
-            const cityData = {
-                city: rawData.location.name,
-                country: rawData.location.country,
-                temperature: rawData.current.temp_c,
-                description: rawData.current.condition.text,
-                humidity: rawData.current.humidity,
-                windSpeed: rawData.current.wind_kph,
-                forecast: extractForecastData(rawData.forecast),
-                warning: checkWarning(rawData.current.temp_c)
-            };
+            let cityData;
+            if (cachedCityData) {
+                logger.info(`Cache hit for city: ${city}`);
+                cityData = cachedCityData;
+            } else {
+                logger.info(`Cache miss for city: ${city}, fetching from API`);
+                const rawData = await fetchCityWeather(city);
+                cityData = formatCityData(rawData);
 
-            await WeatherRecord.findOneAndUpdate(
-                { city: cityData.city },
-                cityData,
-                { upsert: true, new: true }
-            );
+                // Cache individual city data
+                await cacheWeatherData(city, cityData, 10); // 10 minutes
+
+                // Save to MongoDB
+                await WeatherRecord.findOneAndUpdate(
+                    { city: cityData.city },
+                    cityData,
+                    { upsert: true, new: true }
+                );
+            }
 
             weatherDataList.push(cityData);
         }
 
-        // Ab aggregation pipeline use karo
-        const aggregationResult = await WeatherRecord.aggregate([
-            // Step 1: Sirf request ki cities filter karo
-            {
-                $match: {
-                    city: { $in: cities }
-                }
-            },
-            // Step 2: Group karo aur calculations karo
-            {
-                $group: {
-                    _id: null,
-                    averageTemperature: { $avg: "$temperature" },
-                    highestTemperature: { $max: "$temperature" },
-                    lowestTemperature: { $min: "$temperature" },
-                    allCities: { $push: "$$ROOT" }
-                }
-            },
-            // Step 3: Unwind karo taaki har city ko alag se process kar sakein
-            {
-                $unwind: "$allCities"
-            },
-            // Step 4: Hot cities filter karo
-            {
-                $group: {
-                    _id: null,
-                    averageTemperature: { $first: "$averageTemperature" },
-                    highestTemperature: { $first: "$highestTemperature" },
-                    lowestTemperature: { $first: "$lowestTemperature" },
-                    allCities: { $push: "$allCities" },
-                    hotCities: {
-                        $push: {
-                            $cond: [
-                                { $gt: ["$allCities.temperature", 35] },
-                                "$allCities.city",
-                                null
-                            ]
-                        }
-                    }
-                }
-            },
-            // Step 5: Null values remove karo
-            {
-                $project: {
-                    averageTemperature: 1,
-                    highestTemperature: 1,
-                    lowestTemperature: 1,
-                    allCities: 1,
-                    hotCities: {
-                        $filter: {
-                            input: "$hotCities",
-                            as: "city",
-                            cond: { $ne: ["$$city", null] }
-                        }
-                    }
-                }
-            }
-        ]);
+        // Calculate analytics
+        const temperatures = weatherDataList.map(d => d.temperature);
+        const averageTemperature = temperatures.reduce((a, b) => a + b, 0) / temperatures.length;
+        const highestTemperature = Math.max(...temperatures);
+        const lowestTemperature = Math.min(...temperatures);
 
-        // Aggregation result se data extract karo
-        const result = aggregationResult[0] || {};
+        const highestCity = weatherDataList.find(d => d.temperature === highestTemperature);
+        const lowestCity = weatherDataList.find(d => d.temperature === lowestTemperature);
+        const hotCities = weatherDataList
+            .filter(d => d.temperature > 35)
+            .map(d => d.city);
 
-        // Highest aur lowest temperature wali cities find karo
-        const highestCity = weatherDataList.find(d => d.temperature === result.highestTemperature);
-        const lowestCity = weatherDataList.find(d => d.temperature === result.lowestTemperature);
-
-        // Final response banao
         const analyticsResult = {
-            averageTemperature: parseFloat((result.averageTemperature || 0).toFixed(1)),
+            averageTemperature: parseFloat(averageTemperature.toFixed(1)),
             highestTemperature: {
                 city: highestCity?.city || cities[0],
-                temp: result.highestTemperature || 0
+                temp: highestTemperature
             },
             lowestTemperature: {
                 city: lowestCity?.city || cities[0],
-                temp: result.lowestTemperature || 0
+                temp: lowestTemperature
             },
-            hotCities: result.hotCities || [],
-            allData: weatherDataList
+            hotCities: hotCities,
+            allData: weatherDataList,
+            cached: false,
+            timestamp: new Date()
         };
 
-        successResponse(res, true, "Weather analytics fetched successfully", analyticsResult);
+        // Cache the entire analytics result
+        await cacheMultipleCities(sortedCities, analyticsResult, 10);
 
+        successResponse(
+            res,
+            true,
+            "Weather analytics fetched successfully",
+            { ...analyticsResult, cached: false }
+        );
     } catch (error) {
         next(error);
     }
@@ -250,69 +181,104 @@ export const fetchSingleCityController = async (
 ): Promise<void> => {
     try {
         const cityName = req.params.name;
-        const cityData = await WeatherRecord.findOne({ city: new RegExp(cityName, 'i') });
 
-        if (!cityData) {
-            throw new ApiError(404, `City ${cityName} not found in database`);
+        // Try cache first
+        const cachedData = await getCachedWeather(cityName);
+
+        if (cachedData) {
+            logger.info(`Cache hit for city: ${cityName}`);
+            return successResponse(
+                res,
+                true,
+                "City data from cache",
+                { ...cachedData, cached: true }
+            );
         }
 
-        // TypeScript ko batao ki yeh IWeatherRecord hai
-        const typedCityData = cityData as mongoose.Document & IWeatherRecord & {
-            forecast?: any;
-            warning?: string | null;
-        };
+        logger.info(`Cache miss for city: ${cityName}`);
 
-        const response = {
-            city: (cityData as any).city,
-            currentTemperature: (cityData as any).temperature,
-            forecast: (cityData as any).forecast || null,
-            warning: (cityData as any).warning || null,
-            lastUpdated: (cityData as any).timestamp
-        };
+        // Try database
+        const cityData = await WeatherRecord.findOne({
+            city: new RegExp(cityName, 'i')
+        });
 
-        successResponse(res, true, "City data retrieved", response);
+        if (cityData) {
+            // Cache the database result
+            const formattedData = {
+                city: cityData.city,
+                currentTemperature: cityData.temperature,
+                forecast: cityData.forecast || null,
+                warning: cityData.warning || null,
+                lastUpdated: cityData.timestamp
+            };
+
+            await cacheWeatherData(cityName, formattedData, 10);
+
+            return successResponse(
+                res,
+                true,
+                "City data from database",
+                { ...formattedData, cached: false }
+            );
+        }
+
+        // Fetch from API as last resort
+        const rawData = await fetchCityWeather(cityName);
+        const formattedData = formatCityData(rawData);
+
+        // Cache the API result
+        await cacheWeatherData(cityName, formattedData, 10);
+
+        // Save to database
+        await WeatherRecord.findOneAndUpdate(
+            { city: formattedData.city },
+            formattedData,
+            { upsert: true, new: true }
+        );
+
+        successResponse(
+            res,
+            true,
+            "City data from API",
+            {
+                city: formattedData.city,
+                currentTemperature: formattedData.temperature,
+                forecast: formattedData.forecast,
+                warning: formattedData.warning,
+                lastUpdated: formattedData.timestamp,
+                cached: false
+            }
+        );
+    } catch (error) {
+        next(error);
+    }
+};
+
+// Clear cache endpoint (optional - for testing or admin use)
+export const clearWeatherCacheController = async (
+    req: Request,
+    res: Response,
+    next: NextFunction
+): Promise<void> => {
+    try {
+        const { city } = req.query;
+
+        if (city && typeof city === 'string') {
+            await deleteWeatherCache(city);
+            successResponse(res, true, `Cache cleared for ${city}`);
+        } else {
+            // Clear all weather cache
+            const keys = await redis.keys('weather:*');
+            if (keys.length > 0) {
+                await redis.del(...keys);
+            }
+            successResponse(res, true, "All weather cache cleared");
+        }
     } catch (error) {
         next(error);
     }
 };
 
 
-export const fetchWeatherForcastController = async (
-    req: Request<{}, {}, { city: string }>,
-    res: Response,
-    next: NextFunction
-): Promise<void> => {
-    try {
-        const { city } = req.body;
 
-        // Pehle database check karo
-        const existingData = await WeatherRecord.findOne({ city });
-        if (existingData) {
-            return successResponse(res, true, "Data from database", existingData);
-        }
 
-        // Agar database mein nahi hai, toh API se fetch karo
-        const API_KEY = config.API_Key;
-        const response = await axios.get(`${config.BASE_URL}${city}&days=5`);
-        const data = response.data;
-
-        // Naye format mein data save karo
-        const weatherRecord = new WeatherRecord({
-            city: data.location.name,
-            country: data.location.country,
-            temperature: data.current.temp_c,
-            description: data.current.condition.text,
-            humidity: data.current.humidity,
-            windSpeed: data.current.wind_kph,
-            forecast: extractForecastData(data.forecast),
-            warning: checkWarning(data.current.temp_c)
-        });
-
-        await weatherRecord.save();
-        successResponse(res, true, "Weather data fetched and saved", weatherRecord);
-
-    } catch (error) {
-        logger.error("Fetch weather controller error:", error);
-        next(error);
-    }
-}

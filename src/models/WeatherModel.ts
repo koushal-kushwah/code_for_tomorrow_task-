@@ -1,8 +1,8 @@
 // src/models/WeatherModel.ts
 import * as mongoose from 'mongoose';
-import type { IWeatherRecord, IForecastDay, IForecast } from '../interfaces/weatherModelInterface.js';
+import type { IWeatherRecord, IForrcastDay, IForecast } from '../interfaces/weatherModelInterface.js';
 
-const ForecastDaySchema = new mongoose.Schema<IForecastDay>({
+const ForecastDaySchema = new mongoose.Schema<IForrcastDay>({
     min: { type: Number, required: true },
     max: { type: Number, required: true }
 }, { _id: false });

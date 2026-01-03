@@ -10,6 +10,9 @@ export const config: Config = {
     JWT_EXPIN: process.env.JWT_EXPIN || "1d",
     DB_STRING: process.env.DB_STRING || "mongodb://localhost:27017/ts_practice2",
     API_Key: process.env.API_Key || "7d771bd17648430d94473024252912",
-    BASE_URL: process.env.BASE_URL || "http://api.weatherapi.com/v1/forecast.json?key=7d771bd17648430d94473024252912&q="
-
+    BASE_URL: process.env.BASE_URL || "http://api.weatherapi.com/v1/forecast.json?key=7d771bd17648430d94473024252912&q=",
+    REDIS_HOST: process.env.REDIS_HOST || "redis-13242.c264.ap-south-1-1.ec2.cloud.redislabs.com",
+    REDIS_PORT: parseInt(process.env.REDIS_PORT || "13242"),
+    REDIS_PASSWORD: process.env.REDIS_PASSWORD || 'oYgGSE1Cnkm7Lufbbve5IOpix9bIBDLB',
 }
+

@@ -1,18 +1,18 @@
-// src/interfaces/weatherModelInterface.ts
 import mongoose, { Document } from "mongoose";
 
-export interface IForecastDay {
-    min: number;
-    max: number;
-}
+export interface IForrcastDay {
+    min: number,
+    max: number,
+};
 
 export interface IForecast {
-    day1: IForecastDay;
-    day2: IForecastDay;
-    day3: IForecastDay;
-    day4: IForecastDay;
-    day5: IForecastDay;
+    day1: IForrcastDay,
+    day2: IForrcastDay,
+    day3: IForrcastDay,
+    day4: IForrcastDay,
+    day5: IForrcastDay,
 }
+
 
 export interface IWeatherRecord extends mongoose.Document {
     city: string;
